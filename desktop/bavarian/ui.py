@@ -174,6 +174,11 @@ class Window(QMainWindow):
         def receive():
             while sock.hasPendingDatagrams():
                 data, peer, port = sock.readDatagram(sock.pendingDatagramSize())
+                if port == 6811:
+                    match = re.search(rb"BMWVIN([A-HJ-NPR-Z0-9]{17})(?![A-Z0-9])", bytes(data))
+                    if match:
+                        finish(f"BMW gateway identified via ENET at {peer.toString()}\nVIN: {match[1].decode('ascii')}")
+                        return
                 if port != 13400 or len(data) not in (40, 41):
                     continue
                 if data[1] != (255 ^ data[0]) or data[2:4] != bytes.fromhex("0004"):
@@ -191,7 +196,10 @@ class Window(QMainWindow):
                 finish(sock.errorString())
                 return
             request = bytes.fromhex("FF 00 00 01 00 00 00 00")
-            if sock.writeDatagram(request, entry.broadcast(), 13400) != len(request):
+            sent_doip = sock.writeDatagram(request, entry.broadcast(), 13400)
+            enet_request = bytes.fromhex("00 00 00 00 00 11")
+            sent_enet = sock.writeDatagram(enet_request, entry.broadcast(), 6811)
+            if sent_doip < 0 and sent_enet < 0:
                 finish(sock.errorString())
                 return
             start.setEnabled(False)
@@ -201,7 +209,7 @@ class Window(QMainWindow):
         start = button("Discover vehicle", discover, True, adapters.count() > 0)
         box.addWidget(start)
         sock.readyRead.connect(receive)
-        timer.timeout.connect(lambda: finish("No DoIP identification reply. Check adapter and ignition, then compare with E-Sys."))
+        timer.timeout.connect(lambda: finish("No vehicle identification reply. Check adapter and ignition, then compare with E-Sys."))
         dialog.exec()
         timer.stop()
         sock.close()
