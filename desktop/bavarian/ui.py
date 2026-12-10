@@ -1,6 +1,9 @@
 import json
+import re
+from PySide6.QtNetwork import QNetworkInterface, QUdpSocket, QAbstractSocket
+from PySide6.QtCore import QTimer
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QDialog, QComboBox, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QFrame, QStackedWidget, QButtonGroup, QTableWidget, QTableWidgetItem,
     QHeaderView, QScrollArea, QFileDialog, QMessageBox, QLineEdit, QCheckBox)
 from .core import Store, Simulator, VERSION
@@ -84,7 +87,7 @@ class Window(QMainWindow):
             self.navs[page] = b
             nav.addWidget(b)
         nav.addStretch()
-        nav.addWidget(label("LOCAL • OFFLINE ONLY", "sub"))
+        nav.addWidget(label("LOCAL WORKSHOP", "sub"))
         row.addWidget(sidebar)
         self.stack = QStackedWidget()
         row.addWidget(self.stack, 1)
@@ -108,7 +111,7 @@ class Window(QMainWindow):
         layout.setContentsMargins(30,26,30,26)
         layout.setSpacing(14)
         layout.addWidget(label(name, "heading"))
-        layout.addWidget(label("SIMULATION ACTIVE — all vehicle values are fictional" if self.sim.vehicle else "OFFLINE — no real vehicle communication in v0.1", "sub"))
+        layout.addWidget(label("SIMULATION ACTIVE — all vehicle values are fictional" if self.sim.vehicle else "Simulator offline • Live ENET discovery available under Vehicle", "sub"))
         getattr(self, "page_" + name.lower())(layout)
         layout.addStretch()
         scroll.setWidget(body)
@@ -131,7 +134,7 @@ class Window(QMainWindow):
         c.addWidget(button("Disconnect simulator" if v else "Connect G30 simulator", self.toggle, True))
         r = QHBoxLayout()
         l.addLayout(r)
-        card(r, "CONNECTION", "No physical ENET transport implemented", "Demo" if v else "Offline")
+        card(r, "CONNECTION", "Open Vehicle to test live ENET discovery", "Demo" if v else "Offline")
         card(r, "WORKSPACE", "Local SQLite metadata snapshots", str(len(self.store.snapshots())))
         for title, detail in [("Diagnostics", "Inspect fictional control units"), ("CarPlay", "View sample compatibility checklist"), ("Backups", "Save and export local demo metadata")]:
             c = card(l, title.upper(), detail)
@@ -140,7 +143,69 @@ class Window(QMainWindow):
     def page_vehicle(self, l):
         l.addWidget(button("Disconnect simulator" if self.sim.vehicle else "Connect G30 simulator", self.toggle, True))
         table(l, ["Vehicle attribute", "Value"], list(self.sim.vehicle.items()) if self.sim.vehicle else [("Connection", "Offline")])
-        card(l, "ENET / DoIP", "Reserved for a future validated read-only transport. No network traffic is generated.")
+        l.addWidget(button("Test live ENET connection", self.test_enet, True))
+
+    def test_enet(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Live ENET vehicle discovery")
+        box = QVBoxLayout(dialog)
+        box.addWidget(label("Select the Ethernet adapter plugged into the BMW."))
+        adapters = QComboBox()
+        for adapter in QNetworkInterface.allInterfaces():
+            flags = adapter.flags()
+            if not flags & QNetworkInterface.InterfaceFlag.IsUp or flags & QNetworkInterface.InterfaceFlag.IsLoopBack:
+                continue
+            for entry in adapter.addressEntries():
+                if entry.ip().protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol and not entry.broadcast().isNull():
+                    adapters.addItem(f"{adapter.humanReadableName()} ({entry.ip().toString()})", entry)
+        box.addWidget(adapters)
+        status = label("Ready" if adapters.count() else "No active IPv4 adapter. Connect ENET and reopen this window.")
+        box.addWidget(status)
+        sock = QUdpSocket(dialog)
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+
+        def finish(message):
+            timer.stop()
+            sock.close()
+            status.setText(message)
+            start.setEnabled(True)
+
+        def receive():
+            while sock.hasPendingDatagrams():
+                data, peer, port = sock.readDatagram(sock.pendingDatagramSize())
+                if port != 13400 or len(data) not in (40, 41):
+                    continue
+                if data[1] != (255 ^ data[0]) or data[2:4] != bytes.fromhex("0004"):
+                    continue
+                if int.from_bytes(data[4:8], "big") != len(data) - 8:
+                    continue
+                vin = data[8:25]
+                if re.fullmatch(b"[A-HJ-NPR-Z0-9]{17}", vin):
+                    finish(f"Vehicle identified via DoIP at {peer.toString()}\nVIN: {vin.decode('ascii')}")
+                    return
+
+        def discover():
+            entry = adapters.currentData()
+            if not sock.bind(entry.ip(), 0):
+                finish(sock.errorString())
+                return
+            request = bytes.fromhex("FF 00 00 01 00 00 00 00")
+            if sock.writeDatagram(request, entry.broadcast(), 13400) != len(request):
+                finish(sock.errorString())
+                return
+            start.setEnabled(False)
+            status.setText("Waiting for vehicle identification…")
+            timer.start(4000)
+
+        start = button("Discover vehicle", discover, True, adapters.count() > 0)
+        box.addWidget(start)
+        sock.readyRead.connect(receive)
+        timer.timeout.connect(lambda: finish("No DoIP identification reply. Check adapter and ignition, then compare with E-Sys."))
+        dialog.exec()
+        timer.stop()
+        sock.close()
+        dialog.deleteLater()
 
     def page_diagnostics(self, l):
         l.addWidget(label("Read-only fictional control-unit inventory. Not a real diagnostic trouble-code scan."))
